@@ -39,7 +39,7 @@ class ProfileTests(unittest.TestCase):
     def test_short_profile_keeps_two_second_object_confirmation(self):
         args = parsed('--profile', 'short_accidents')
         self.assertEqual(profile_parameters(args), {'profile': 'short_accidents',
-                         'road_seconds': 4., 'bg_delay_s': 4., 'incident_s': 6.})
+                         'road_seconds': 10., 'bg_delay_s': 4., 'incident_s': 6.})
         self.assertEqual(ForegroundObjects((8, 8), 10).confirm_s, 2.)
 
     def test_explicit_values_win_regardless_of_option_order_and_survive_manifest_settings(self):

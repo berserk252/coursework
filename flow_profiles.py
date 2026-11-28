@@ -5,13 +5,13 @@ import math
 
 PROFILES = {
     'standard': {'road_seconds': 10., 'bg_delay_s': 12., 'incident_s': 20.},
-    'short_accidents': {'road_seconds': 4., 'bg_delay_s': 4., 'incident_s': 6.},
+    'short_accidents': {'road_seconds': 10., 'bg_delay_s': 4., 'incident_s': 6.},
 }
 
 
 def add_profile_arguments(parser):
     parser.add_argument('--profile', choices=tuple(PROFILES), default='standard',
-                        help='standard: 10/12/20 с; short_accidents: экспериментальные 4/4/6 с')
+                        help='standard: 10/12/20 с; short_accidents: экспериментальные 10/4/6 с')
     parser.add_argument('--road_seconds', type=float, default=None,
                         help='Окно автоматической калибровки сцены, с; перекрывает профиль')
     parser.add_argument('--bg_delay_s', type=float, default=None,
