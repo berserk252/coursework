@@ -49,6 +49,7 @@ import numpy as np
 from divergence_curl import DivCurl, default_cell
 from flow_canvas import Text, field_canvas, fmt, line_plot, num, video_panel
 from flow_filters import FlowCleaner, SceneGuard
+from flow_profiles import add_profile_arguments, apply_profile
 from bg_model import BackgroundModel
 from spatial_support import SpatialSupport
 from flow_trace import TraceWriter
@@ -269,6 +270,7 @@ def graphs_canvas(P_W, P_H, sm: SpeedMeter, ps: PartSpeed, fh, n_parts, holes, t
 
 
 def process(video, out_root, rel, args, txt):
+    apply_profile(args)
     stem = os.path.splitext(os.path.basename(video))[0]
     ppath = RoadParts.path_for(video, args.parts_dir)
     automatic = args.road_mode == "auto"
@@ -324,7 +326,7 @@ def process(video, out_root, rel, args, txt):
     guard = SceneGuard(fps)
     guard.update(prev_gray)
     hd = HoleDetector(fps, labels, scale, incident_s=args.incident_s, fill_px=0, soft_grow=False, grow_px=24)
-    bgm = BackgroundModel(fps, road) if args.bg else None
+    bgm = BackgroundModel(fps, road, delay_s=getattr(args, 'bg_delay_s', 12.)) if args.bg else None
     occupancy = ForegroundObjects((H, W), fps)
     spatial = SpatialSupport((H, W))
     confirmation=FlowRegionConfirmation(args.incident_s)
@@ -407,7 +409,7 @@ def process(video, out_root, rel, args, txt):
                 frac = np.stack([pool_mean((labels == p).astype(np.float32), dc.cell) for p in range(n_parts)])
                 dc_part = np.where(frac.max(axis=0) >= .5, frac.argmax(axis=0), -1)
                 hd = HoleDetector(fps, labels, scale, incident_s=args.incident_s, fill_px=0, soft_grow=False, grow_px=24)
-                bgm = BackgroundModel(fps, road) if args.bg else None
+                bgm = BackgroundModel(fps, road, delay_s=getattr(args, 'bg_delay_s', 12.)) if args.bg else None
                 occupancy.reset()
                 ps.masks = [labels == p for p in range(n_parts)]
                 ps.win = [[] for _ in range(n_parts)]
@@ -593,17 +595,16 @@ def process(video, out_root, rel, args, txt):
 
 def main():
     ap = argparse.ArgumentParser(description="Оптический поток, фон и полигоны без YOLO; зоны дороги определяются автоматически.")
+    add_profile_arguments(ap)
     ap.add_argument("--video", required=True, help="Файл или папка (все .mp4 в ней и подпапках)")
     ap.add_argument("--parts_dir", default=os.path.join("..", "разметка_дорог"), help="Папка с разметкой частей дороги")
     ap.add_argument("--road_mode", choices=("auto", "manual"), default="auto", help="auto: зоны из движения; manual: прежние JSON для сравнения")
-    ap.add_argument("--road_seconds", type=float, default=10, help="Окно автоматической калибровки каждой сцены, с")
     ap.add_argument("--out_dir", default="polygons_out")
     ap.add_argument("--max_width", type=int, default=640, help="Ширина обработки и одной части видео, px")
     ap.add_argument("--cell", type=int, default=24, help="Клетка поля div/rot при ширине 640 px")
     ap.add_argument("--memory", type=float, default=0.9, help="Сглаживание поля во времени, 0..1")
     ap.add_argument("--egomotion", type=int, default=1)
     ap.add_argument("--edges", type=int, default=1, help="1 = серые контуры кадра на холстах")
-    ap.add_argument("--incident_s", type=float, default=20.0, help="Сколько секунд нет движения в дырке до \"ДТП?\"")
     ap.add_argument("--bg", type=int, default=1, help="1 = дырку, совпавшую с долгим фоном дороги, не считать (тревоги нет)")
     ap.add_argument("--bg_diff_frac", type=float, default=0.25,
                     help="Дырка совпадает с фоном, если отличных от него точек меньше этой доли")
@@ -615,6 +616,10 @@ def main():
                     help="Какие видео писать через запятую: " + ",".join(OUTPUTS) + "; all -- все, none -- только CSV")
     ap.add_argument("--rel", default=".", help="Для одного файла: подпапка внутри каждой папки результата")
     args = ap.parse_args()
+    try:
+        apply_profile(args)
+    except ValueError as error:
+        ap.error(str(error))
     if args.trace_cache and not args.bg:
         ap.error('--trace_cache требует --bg 1')
     if args.outputs == "all":

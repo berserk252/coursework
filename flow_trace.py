@@ -12,7 +12,7 @@ import numpy as np
 
 PREFIX_FILES = ('flow_polygons.py', 'flow_canvas.py', 'flow_filters.py', 'divergence_curl.py',
                 'flow_stats.py', 'bg_model.py', 'flow_holes.py', 'foreground_objects.py',
-                'auto_road.py', 'road_parts.py', 'mask_regions.py', 'flow_trace.py')
+                'auto_road.py', 'road_parts.py', 'mask_regions.py', 'flow_trace.py', 'flow_profiles.py')
 
 
 def sha(path):

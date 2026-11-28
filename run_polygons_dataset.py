@@ -10,6 +10,7 @@ import hashlib
 import html
 import importlib.abc
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -21,22 +22,45 @@ import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, wait, FIRST_COMPLETED
 from datetime import datetime, timezone
+from zoneinfo import ZoneInfo
 
 import cv2
+
+from flow_profiles import (add_profile_arguments, apply_profile, parameters_from_settings,
+                           profile_parameters)
 
 KINDS = ('combined', 'video_arrows', 'divergence', 'curl', 'graphs')
 TABLES = ('stats', 'holes', 'field_stats')
 ALGORITHM = ('flow_polygons.py', 'flow_canvas.py', 'flow_filters.py', 'divergence_curl.py',
              'flow_stats.py', 'bg_model.py', 'flow_holes.py', 'foreground_objects.py',
-             'auto_road.py', 'road_parts.py', 'mask_regions.py', 'spatial_support.py', 'flow_trace.py')
+             'auto_road.py', 'road_parts.py', 'mask_regions.py', 'spatial_support.py', 'flow_trace.py',
+             'flow_profiles.py')
 FORBIDDEN = {'torch', 'torchvision', 'ultralytics', 'vehicle_tracker'}
-SETTINGS = ['--road_mode', 'auto', '--road_seconds', '10', '--max_width', '640',
+SETTINGS = ['--road_mode', 'auto', '--max_width', '640',
             '--cell', '24', '--memory', '0.9', '--egomotion', '1', '--edges', '1',
-            '--incident_s', '20', '--bg', '1', '--bg_diff_frac', '0.25', '--outputs', 'all']
+            '--bg', '1', '--bg_diff_frac', '0.25', '--outputs', 'all']
+
+
+def settings_for(args):
+    parameters = profile_parameters(args)
+    return [part for name, value in parameters.items() for part in ('--' + name, str(value))] + SETTINGS
 
 
 def now():
     return datetime.now(timezone.utc).isoformat()
+
+
+def report_identity(manifest):
+    """Date this run in the user's timezone, including historical manifests."""
+    try:
+        started = datetime.fromisoformat(manifest['created_utc'])
+    except (KeyError, TypeError, ValueError):
+        started = datetime.fromisoformat(now())
+    if started.tzinfo is None:
+        started = started.replace(tzinfo=timezone.utc)
+    local_date = started.astimezone(ZoneInfo('Asia/Yerevan'))
+    return {'date_label': local_date.strftime('%d.%m.%Y'),
+            'pdf_name': 'Отчёт_полный_прогон_без_YOLO_' + local_date.strftime('%d_%m_%Y') + '.pdf'}
 
 
 def sha(path):
@@ -70,6 +94,7 @@ def meta(path):
 
 
 def prepare(args, out, audit):
+    parameters = profile_parameters(args)
     if not args.inputs:
         raise ValueError('Для первого запуска нужны --inputs')
     here = Path(__file__).resolve().parent
@@ -109,7 +134,8 @@ def prepare(args, out, audit):
                 if p.is_file():
                     protected[str(p.resolve())] = sha(p)
     manifest = {'created_utc': now(), 'inputs': list(map(str, roots)), 'out_root': str(out),
-                'settings': SETTINGS, 'videos': files, 'total': len(files),
+                'profile': parameters['profile'], 'parameters': parameters,
+                'settings': settings_for(args), 'videos': files, 'total': len(files),
                 'pairs': sum(v['pairs'] for v in files),
                 'duration_s': sum(v['duration_s'] for v in files),
                 'algorithm_sha256': {name: sha(snapshot / name) for name in ALGORITHM},
@@ -139,7 +165,22 @@ def paths(root, item):
             for kind in KINDS + TABLES}
 
 
-def verify(root, item):
+def verification_incident_s(proof, manifest=None):
+    """Use recorded thresholds and reject a proof from a differently configured run."""
+    expected = parameters_from_settings(manifest.get('settings', []))['incident_s'] if manifest is not None else None
+    nested = proof.get('parameters', {}).get('incident_s')
+    recorded = proof.get('incident_s', nested)
+    threshold = float(recorded if recorded is not None else expected if expected is not None else 20.)
+    if not math.isfinite(threshold) or threshold <= 0:
+        raise ValueError('Недопустимый порог incident_s в доказательстве запуска')
+    if nested is not None and not math.isclose(threshold, float(nested)):
+        raise ValueError('Противоречивые пороги incident_s в доказательстве запуска')
+    if expected is not None and not math.isclose(threshold, expected):
+        raise ValueError('Порог incident_s не совпадает с зафиксированными настройками')
+    return threshold
+
+
+def verify(root, item, manifest=None):
     artifacts = paths(root, item)
     with artifacts['stats'].open() as stream:
         rows = list(csv.DictReader(stream))
@@ -169,6 +210,7 @@ def verify(root, item):
     proof = json.loads((root / 'flow_only_proof.json').read_text())
     if not proof.get('flow_only'):
         raise ValueError('Нет доказательства запуска без нейросети')
+    incident_s = verification_incident_s(proof, manifest)
     diagnostics=root/'diagnostics'/item['rel']/item['stem']
     if proof.get('debug_masks'):
         import numpy as np
@@ -182,7 +224,7 @@ def verify(root, item):
                     raise ValueError('Двойной учёт пикселей разных областей')
                 for index_mask in np.flatnonzero(red):
                     mask=masks[index_mask]
-                    if data['hole_observed_s'][index_mask]<20-1e-4:
+                    if data['hole_observed_s'][index_mask]<incident_s-1e-4:
                         raise ValueError('Область унаследовала чужое время наблюдения')
                     margin=max(1,round(3*mask.shape[1]/640))
                     bounded=cv2.dilate(data['hole_anchors'][index_mask].astype(np.uint8),
@@ -212,7 +254,8 @@ def verify(root, item):
         if n != item['pairs'] or abs(fps - item['fps']) > .0005:
             raise ValueError(f"Неполное видео {kind}: {n}, ожидалось {item['pairs']}; FPS {fps}")
         videos[kind] = {'frames': n, 'fps': fps, 'bytes': artifacts[kind].stat().st_size}
-    return {'frames': item['pairs'], 'scenes': len(plans), 'parts_by_scene': [p['parts'] for p in plans],
+    return {'frames': item['pairs'], 'incident_s': incident_s,
+            'scenes': len(plans), 'parts_by_scene': [p['parts'] for p in plans],
             'cuts': sum(int(r['cut']) for r in rows), 'hole_rows': len(holes),
             'frames_with_regions': sum(int(r['holes']) > 0 for r in rows),
             'incident_frames': sum(int(r['incident']) for r in rows),
@@ -222,6 +265,7 @@ def verify(root, item):
 
 def worker(item, manifest, audit):
     check_snapshot(manifest, audit)
+    parameters = parameters_from_settings(manifest['settings'])
     blocked = []
     class NoNeural(importlib.abc.MetaPathFinder):
         def find_spec(self, fullname, path=None, target=None):
@@ -245,6 +289,7 @@ def worker(item, manifest, audit):
         loaded = sorted(m for m in sys.modules if m.split('.')[0] in FORBIDDEN)
         save(work / 'flow_only_proof.json', {'status': status, 'blocked_imports': blocked,
              'neural_modules_loaded': loaded, 'flow_only': status == 'complete' and not blocked and not loaded,
+             'parameters': parameters, 'incident_s': parameters['incident_s'],
              'debug_masks':'--debug_masks' in manifest['settings']})
 
 
@@ -259,13 +304,23 @@ def reuse_preview(item, manifest, work):
     previous_source = old_manifest.get('protected_files', {}).get(item['source'], {})
     if previous_source.get('sha256') != item['sha256']:
         return False
-    if any(sha(old_audit / 'code_final' / name) != digest for name, digest in manifest['algorithm_sha256'].items()):
+    if any(not (old_audit / 'code_final' / name).is_file() or sha(old_audit / 'code_final' / name) != digest
+           for name, digest in manifest['algorithm_sha256'].items()):
         return False
     if not all(p.is_file() for p in paths(previous, item).values()):
         return False
     proof = json.loads((old_audit / 'no_yolo_proof.json').read_text())
     if not proof.get('flow_only'):
         raise ValueError('Проба использовала нейросеть')
+    previous_parameters = proof.get('parameters') or old_manifest.get('parameters') or parameters_from_settings(old_manifest.get('settings', []))
+    current_parameters = parameters_from_settings(manifest.get('settings', []))
+    if any(previous_parameters.get(name) != current_parameters[name]
+           for name in ('road_seconds', 'bg_delay_s', 'incident_s')):
+        return False
+    try:
+        verification_incident_s(proof, manifest)
+    except ValueError:
+        return False
     for name, source in paths(previous, item).items():
         target = paths(work, item)[name]
         target.parent.mkdir(parents=True, exist_ok=True)
@@ -280,7 +335,8 @@ def reuse_preview(item, manifest, work):
             target.mkdir(parents=True, exist_ok=True)
             for p in source.glob(item['stem'] + '_*.png'):
                 shutil.copy2(p, target / p.name)
-    save(work / 'flow_only_proof.json', dict(proof, reused_from=str(previous)))
+    save(work / 'flow_only_proof.json', dict(proof, reused_from=str(previous),
+         parameters=current_parameters, incident_s=current_parameters['incident_s']))
     return True
 
 
@@ -321,6 +377,7 @@ def summary(out, manifest, state):
 
 
 def report(out, manifest, state):
+    identity = report_identity(manifest)
     figures = out / 'comparisons'
     figures.mkdir(exist_ok=True)
     from PIL import Image, ImageDraw, ImageFont
@@ -358,9 +415,17 @@ def report(out, manifest, state):
     @page {size:A4 landscape;margin:15mm} body{font:12px sans-serif;line-height:1.4}
     table{border-collapse:collapse;width:100%;font-size:10px}td,th{border:1px solid #ccc;padding:4px;text-align:left}
     thead{display:table-header-group}figure{break-inside:avoid; margin:18px 0}img{width:100%}h2{break-before:page}
-    </style><h1>Полный прогон оптического потока без YOLO — 14.11.2026</h1>'''
+    </style>'''
+    document += f"<h1>Полный прогон оптического потока без YOLO — {identity['date_label']}</h1>"
     document += f"<p>Полностью обработано {len(manifest['videos'])} роликов, {manifest['pairs']} межкадровых пар. Пять MP4 на ролик. Все MP4 декодированы целиком; CSV проверены на непрерывность кадров. Ручные зоны и нейросетевые модули не использовались.</p>"
-    document += '<p>Настройки: ширина до 640 px, автоматическая дорога по 10 с движения каждой сцены, накопленный фон, восстановление связанных участков кузова по цвету. Небольшие внутренние просветы восстанавливаются; большие наблюдавшиеся фоновые просветы сохраняются. Узкие неизвестные промежутки между краями кузова могут достраиваться локально и учитываются отдельно от наблюдавшегося эталона. Красный статус требует собственного времени устойчивой области, достаточного фона и связи с дыркой в потоке; новая соседняя очередь не наследует готовое подтверждение.</p>'
+    parameters = parameters_from_settings(manifest.get('settings', []))
+    document += (f"<p>Профиль: {escape(parameters['profile'])}. Настройки: ширина до 640 px, "
+                 f"автоматическая дорога по {parameters['road_seconds']:g} с движения каждой сцены, "
+                 f"задержка пополнения фона {parameters['bg_delay_s']:g} с, "
+                 f"собственное время устойчивой области до красного статуса {parameters['incident_s']:g} с. "
+                 'Восстановление связанных участков кузова по цвету. Небольшие внутренние просветы восстанавливаются; большие наблюдавшиеся фоновые просветы сохраняются. Узкие неизвестные промежутки между краями кузова могут достраиваться локально и учитываются отдельно от наблюдавшегося эталона. Красный статус требует достаточного фона и связи с дыркой в потоке; новая соседняя очередь не наследует готовое подтверждение.</p>')
+    if parameters['profile'] == 'short_accidents' or parameters['incident_s'] != 20.:
+        document += '<p>Это эксперимент с сокращёнными временными окнами. Его критерий отличается от стандартных 20 с; частота срабатываний не является сопоставимой оценкой точности двух порогов.</p>'
     document += '<p>Ограничения: сходные цвета, тени, перекрытия и неизвестный начальный фон оставляют ошибки. Области не гарантируют разделения каждого автомобиля. Числа красных меток — срабатывания правила, а не точность распознавания ДТП. Парные кадры сравнивают версии целиком: ручные зоны старой версии и автоматические зоны новой отличаются.</p>'
     document += '<table><thead><tr><th>Видео</th><th>Пар</th><th>Кадров с областями</th><th>Кадров ДТП?</th><th>Первое ДТП?, с</th></tr></thead><tbody>' + ''.join(rows) + '</tbody></table><h2>Парные кадры аварий</h2>'
     for stem, second, name in pictures:
@@ -368,13 +433,13 @@ def report(out, manifest, state):
     (out / 'report.html').write_text(document)
     browser = shutil.which('chromium')
     if browser:
+        pdf = out / identity['pdf_name']
         (out / 'служебные_данные').mkdir(parents=True, exist_ok=True)
         command = [browser, '--headless', '--disable-gpu', '--disable-background-networking',
                    '--no-pdf-header-footer', f'--user-data-dir={out / "служебные_данные/browser_profile"}',
-                   f'--print-to-pdf={out / "Отчёт_полный_прогон_без_YOLO_14_11_2026.pdf"}', (out / 'report.html').as_uri()]
+                   f'--print-to-pdf={pdf}', (out / 'report.html').as_uri()]
         with (out / 'служебные_данные/report.log').open('w') as log:
             subprocess.run(command, stdout=log, stderr=subprocess.STDOUT, check=True, timeout=180)
-        pdf = out / 'Отчёт_полный_прогон_без_YOLO_14_11_2026.pdf'
         if not pdf.is_file() or not pdf.read_bytes().startswith(b'%PDF'):
             raise ValueError('Chromium не создал PDF')
         if shutil.which('qpdf'):
@@ -436,7 +501,7 @@ def run(args, out, audit, manifest):
                 with lock:
                     state['videos'][key]['status'] = 'verifying'
                     persist()
-                result = verify(work, item)
+                result = verify(work, item, manifest)
                 if sha(item['source']) != item['sha256']:
                     raise ValueError('Исходник изменился во время обработки')
                 publish(work, out, item, audit)
@@ -501,6 +566,7 @@ def run(args, out, audit, manifest):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    add_profile_arguments(parser)
     parser.add_argument('--inputs', nargs='+')
     parser.add_argument('--out_root', required=True)
     parser.add_argument('--jobs', type=int, default=3)
@@ -512,6 +578,10 @@ def main():
     parser.add_argument('--prepare_only', action='store_true')
     parser.add_argument('--worker')
     args = parser.parse_args()
+    try:
+        apply_profile(args)
+    except ValueError as error:
+        parser.error(str(error))
     if args.jobs < 1:
         parser.error('--jobs должен быть положительным')
     cv2.setNumThreads(1)
