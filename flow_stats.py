@@ -65,7 +65,8 @@ class SpeedMeter:
         self.drop = NAN       # падение скорости относительно базовой, 0..1; nan -- не определено
         self.area = 0.0       # доля дороги, где сейчас есть движение
 
-    def update(self, c, t: float, valid: bool = True, occupied: bool | None = None) -> "SpeedMeter":
+    def update(self, c, t: float, valid: bool = True, occupied: bool | None = None,
+               object_speeds_px_s=None) -> "SpeedMeter":
         """c -- CleanFlow; valid=False -- кадр негоден (склейка, чёрный кадр):
         ничего не измеряем; occupied -- дорога занята (есть стоящие машины)."""
         if not valid:
@@ -82,7 +83,15 @@ class SpeedMeter:
             return self
         mv = c.moving & road
         self.area = float(mv.sum()) / float(road.sum())
-        if self.area >= self.min_area:
+        if object_speeds_px_s is not None:
+            observed = [float(speed) for speed in object_speeds_px_s if math.isfinite(speed)]
+            self.v_frame = float(np.median(observed)) if observed else NAN
+            if not observed:
+                self.win.append(NAN)
+                self.v, self.drop = NAN, NAN
+                self._log(t)
+                return self
+        elif self.area >= self.min_area:
             self.v_frame = float(np.median(c.mag_clean[mv])) * self.fps / self.scale
         else:
             self.v_frame = NAN
@@ -99,7 +108,7 @@ class SpeedMeter:
             else:
                 self.base = self.base_a * self.base + (1 - self.base_a) * self.v
 
-        if math.isnan(self.base):
+        if math.isnan(self.base) or (object_speeds_px_s is not None and self.base <= 0):
             self.drop = NAN
         elif moving_now:
             self.drop = float(np.clip(1.0 - self.v / self.base, 0.0, 1.0))

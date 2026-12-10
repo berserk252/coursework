@@ -11,8 +11,11 @@ import cv2
 import numpy as np
 
 PREFIX_FILES = ('flow_polygons.py', 'flow_canvas.py', 'flow_filters.py', 'divergence_curl.py',
-                'flow_stats.py', 'bg_model.py', 'flow_holes.py', 'foreground_objects.py',
-                'auto_road.py', 'road_parts.py', 'mask_regions.py', 'flow_trace.py', 'flow_profiles.py')
+                'flow_stats.py', 'bg_model.py', 'registered_background.py', 'refined_background.py',
+                'background_registration_refiner.py', 'reference_background.py', 'reference_camera_policy.py',
+                'camera_v3.py', 'reference_klt_base_v2.py', 'stationary_confirmation.py', 'flow_holes.py', 'foreground_objects.py',
+                'auto_road.py', 'road_parts.py', 'mask_regions.py', 'flow_trace.py', 'flow_profiles.py',
+                'hole_sensitivity.py')
 
 
 def sha(path):

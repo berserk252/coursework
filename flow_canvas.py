@@ -223,6 +223,12 @@ def field_canvas(P_W, P_H, frame, dc: DivCurl, which: str, txt: Text, edges=True
         val, scale, sign = dc.rot, dc.scale_rot, -1.0
         title, alt = "Ротор", "Curl"
         sub, sub_alt = "красный — по часовой, синий — против часовой", "red: clockwise, blue: counter-clockwise"
+    reconstructed = getattr(dc, 'field_quantity', None) == 'conditional_velocity_v'
+    if reconstructed:
+        title += ", оценка YOLO"
+        alt += ", estimated YOLO velocity"
+        sub += "; серое — нет оценки"
+        sub_alt += "; gray: unavailable"
 
     if compact:
         fs = max(10, P_W // 13)
@@ -244,6 +250,25 @@ def field_canvas(P_W, P_H, frame, dc: DivCurl, which: str, txt: Text, edges=True
         return img
     x0, y0 = pad + (aw - pw) // 2, top + (ah - ph) // 2
     plot = np.full((ph, pw, 3), 255, np.uint8)
+    if reconstructed:
+        # A valid zero derivative is white. Unknown cells have a separate gray
+        # background, rather than a fabricated zero or NaN color interpolation.
+        known_image = np.zeros((H, W), np.uint8)
+        known = getattr(dc, 'derivative_support', None)
+        if known is not None:
+            kh, kw = known.shape
+            pixels = cv2.resize(known.astype(np.uint8), (kw * dc.cell, kh * dc.cell),
+                                interpolation=cv2.INTER_NEAREST)
+            estimator = getattr(dc, 'estimator', None)
+            if estimator is not None:
+                # A majority-labelled grid cell can straddle a polygon edge.
+                # Paint only the pixels of that cell's own manual road part.
+                pixel_parts = cv2.resize(estimator.grid_part.astype(np.float32),
+                    (pixels.shape[1], pixels.shape[0]), interpolation=cv2.INTER_NEAREST)
+                pixels &= (estimator.labels[:pixels.shape[0], :pixels.shape[1]] == pixel_parts)
+            known_image[:pixels.shape[0], :pixels.shape[1]] = pixels
+        known_plot = cv2.resize(known_image, (pw, ph), interpolation=cv2.INTER_NEAREST) > 0
+        plot[~known_plot] = (240, 240, 240)
 
     if edges:
         g = cv2.resize(cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY), (pw, ph), interpolation=cv2.INTER_AREA)
@@ -253,13 +278,23 @@ def field_canvas(P_W, P_H, frame, dc: DivCurl, which: str, txt: Text, edges=True
     if val is not None and scale > 0:
         gh, gw = val.shape
         vis = np.clip(dc.cover / 0.05, 0.0, 1.0)      # вне движения -- белый
-        t = np.clip(sign * val / scale, -1.0, 1.0) * vis
         rw, rh = max(1, int(round(gw * cell * s))), max(1, int(round(gh * cell * s)))
-        up = cv2.resize(t.astype(np.float32), (rw, rh), interpolation=cv2.INTER_CUBIC)
+        if reconstructed:
+            known = np.isfinite(val) & dc.derivative_support
+            display_val = np.where(np.abs(val) < dc.display_derivative_floor, 0., val)
+            t = np.where(known, np.clip(sign * display_val / scale, -1., 1.) * vis, 0.)
+            # Do not blend values across unknown cells or different road parts.
+            up = cv2.resize(t.astype(np.float32), (rw, rh), interpolation=cv2.INTER_NEAREST)
+            up_known = cv2.resize(known.astype(np.uint8), (rw, rh), interpolation=cv2.INTER_NEAREST) > 0
+        else:
+            t = np.clip(sign * val / scale, -1.0, 1.0) * vis
+            up = cv2.resize(t.astype(np.float32), (rw, rh), interpolation=cv2.INTER_CUBIC)
         rw, rh = min(rw, pw), min(rh, ph)
         up = np.clip(up[:rh, :rw], -1, 1)
         col = colormap(up)
         a = np.clip(np.abs(up) * 4.0, 0.0, 1.0)[..., None]   # почти ноль -- видно контуры
+        if reconstructed:
+            a *= (up_known[:rh, :rw] & known_plot[:rh, :rw])[..., None]
         reg = plot[:rh, :rw].astype(np.float32)
         plot[:rh, :rw] = (reg * (1 - a) + col.astype(np.float32) * a).astype(np.uint8)
 

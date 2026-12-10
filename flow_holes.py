@@ -249,6 +249,9 @@ class HoleDetector:
         self.prev_move = np.zeros(g, bool)
         self.act = np.ones(g, np.float32)        # доля времени с движением за последние act_s секунд
         self.prev_raw = np.zeros(g, bool)
+        self._last_fresh_t = None               # повтор CFR-кадра не является новым измерением
+        self._support_last_t = None
+        self._support_previous = None
         self.t0 = None                           # начало сцены
         self.r_now = np.zeros(g, np.float32)     # частота проездов сейчас, 1/с
         self.w_now = 0.0
@@ -266,8 +269,17 @@ class HoleDetector:
         self.b_prev = np.zeros((self.bh, self.bw), bool)
         self.recent: dict = {}                   # номер дырки -> (клетки, когда видели)
         self.state = HoleState()
+        self.gate_stats = {}
 
     # ------------------------------------------------------------------
+
+    def _clear_motion_gate(self) -> None:
+        """Не подтверждать новое движение измерением до разрыва наблюдений."""
+        self.prev_raw.fill(False)
+        self.b_prev.fill(False)
+        self.prev_move.fill(False)
+        self._last_fresh_t = None
+        self.occl.fill(0.0)
 
     def _upstream(self, ks=None) -> np.ndarray:
         """Для каждой клетки -- клетки выше по течению: центр - k * клетка * направление,
@@ -291,14 +303,48 @@ class HoleDetector:
             idx[..., n] = np.where(same, uj * gw + ui, N)
         return idx.reshape(N, len(ks))
 
-    def update(self, c, t: float, valid: bool = True, cut: bool = False, div=None, keep=None) -> HoleState:
+    def update(self, c, t: float, valid: bool = True, cut: bool = False, div=None, keep=None,
+               repeated_frame: bool = False) -> HoleState:
         """div -- дивергенция поля (DivCurl.div, 1/с) на своей сетке или None;
         keep -- функция без аргументов -> bool (gh, gw): клетки, где по картинке пустой асфальт
-        (см. bg_model); при разрастании дырки на область аварии они не берутся."""
+        (см. bg_model); при разрастании дырки на область аварии они не берутся;
+        repeated_frame -- точный повтор исходного кадра после приведения к CFR:
+        время идёт, но нового измерения движения нет. Два свежих измерения могут
+        подтвердить друг друга через повторы, только если между ними не больше 0.5 с."""
         if cut:
             self.reset()
+        supported = None
+        support_pixels = getattr(c, 'support', None)
+        if support_pixels is not None:
+            support_pixels = np.asarray(support_pixels, dtype=bool)
+            if support_pixels.shape != (self.H, self.W):
+                raise ValueError('Velocity support shape differs from the processing frame')
+            supported = np.zeros((self.gh, self.gw), bool)
+            for p in range(self.n_parts):
+                fraction = pool_mean((support_pixels & self.part_px[p]).astype(np.float32), self.cell)
+                sel = self.cell_part == p
+                supported[sel] = (fraction[sel] / np.maximum(self.part_frac[p][sel], 1e-6)) >= self.move_frac
+            if not valid:
+                supported[:] = False
+            dt_support = max(0., t - self._support_last_t) if self._support_last_t is not None else 0.
+            previous = supported if self._support_previous is None else self._support_previous
+            unknown_interval = ~(supported & previous)
+            # Missing detector evidence pauses stop timers; a returning track
+            # cannot inherit unobserved seconds as a measured stationary zero.
+            for timestamp in (self.last_move, self.still_since, self.hole_since, self.ring_ok):
+                shift = unknown_interval & np.isfinite(timestamp)
+                timestamp[shift] += dt_support
+            self.prev_raw[~supported] = False
+            self.prev_move[~supported] = False
+            self._support_last_t = t
+            self._support_previous = supported.copy()
         if not valid:
+            self._clear_motion_gate()
+            if supported is not None:
+                self.state = HoleState()
             return self.state                  # негодный кадр: решение не меняем
+        if self._last_fresh_t is not None and not (0 <= t - self._last_fresh_t <= 0.5):
+            self._clear_motion_gate()
         cell = self.cell
         self.n += 1
         if self.t0 is None:
@@ -306,31 +352,43 @@ class HoleDetector:
         # доля движущихся пикселей своей части в каждой клетке. Одиночные точки
         # убираем открытием: на сжатом видео бывают кадры, где шум сжатия даёт
         # россыпь "движения" по всему кадру, в том числе на стоящих машинах
-        px = cv2.morphologyEx(c.moving.astype(np.uint8), cv2.MORPH_OPEN, self.k_open) > 0
+        px = (np.zeros((self.H, self.W), bool) if repeated_frame else
+              cv2.morphologyEx(c.moving.astype(np.uint8), cv2.MORPH_OPEN, self.k_open) > 0)
+        if support_pixels is not None:
+            px &= support_pixels
         mv = np.zeros((self.gh, self.gw), np.float32)
         for p in range(self.n_parts):
             mp = pool_mean((px & self.part_px[p]).astype(np.float32), cell)
             sel = self.cell_part == p
             mv[sel] = mp[sel] / np.maximum(self.part_frac[p][sel], 1e-6)
         road = self.cell_part >= 0
+        if supported is not None:
+            road &= supported
         raw = (mv >= self.move_frac) & road
-        # движение -- только если оно есть два кадра подряд: машина проезжает клетку
-        # за несколько кадров, а вспышка шума -- один кадр
-        moving = raw & self.prev_raw
-        self.prev_raw = raw
-        self.act = (self.a_act * self.act + (1 - self.a_act) * moving).astype(np.float32)
+        # Движение требует двух свежих измерений: повтор CFR не подтверждает
+        # вспышку шума, но и не разрывает короткую последовательность проезда.
+        moving = raw & self.prev_raw & (not repeated_frame)
+        if not repeated_frame:
+            self.prev_raw = raw
+            self._last_fresh_t = t
+        activity = (self.a_act * self.act + (1 - self.a_act) * moving).astype(np.float32)
+        self.act = activity if supported is None else np.where(supported, activity, self.act)
 
-        # история движения блоков (MHI): время последнего движения, тоже два кадра подряд
+        # История движения блоков (MHI): тоже только два свежих измерения.
         b_raw = pool_mean((px & (self.cell_part_px >= 0)).astype(np.float32), self.block) >= 0.3
-        self.b_last[b_raw & self.b_prev] = t
-        self.b_prev = b_raw
+        if not repeated_frame:
+            self.b_last[b_raw & self.b_prev] = t
+            self.b_prev = b_raw
 
         # перекрытие клеток дырки (конечный автомат): движение короче occl_max_s
         # время без движения у клетки дырки не сдвигает
         dt = 1.0 / self.fps
         was = np.isfinite(self.hole_since)
         tol = was & ((t - np.where(was, self.hole_since, t)) >= self.confirm_s)   # подтверждённая дырка
-        self.occl = np.where(moving, self.occl + dt, 0.0).astype(np.float32)
+        # Короткие повторы не превращают непрерывный проезд в серию перекрытий.
+        # Отпустить дырку и обновить last_move может лишь свежее движение ниже.
+        continuous = self.prev_move if repeated_frame else moving
+        self.occl = np.where(continuous, self.occl + dt, 0.0).astype(np.float32)
         released = moving & (~tol | (self.occl > self.occl_max_s))
         self.still_since[released] = t
 
@@ -341,10 +399,11 @@ class HoleDetector:
         pz = np.where(np.isfinite(self.last_move), t - self.last_move, t - self.t0)
         self.pause_sum[start] += pz[start]
         self.last_move[moving] = t
-        self.prev_move = moving
+        if not repeated_frame:
+            self.prev_move = moving
 
         # обычное направление потока в клетке -- сумма векторов очищенного поля
-        f = c.field()
+        f = np.zeros((self.H, self.W, 2), np.float32) if repeated_frame else c.field()
         self.vsum[..., 0] += pool_mean(f[..., 0], cell)
         self.vsum[..., 1] += pool_mean(f[..., 1], cell)
         if self.up_idx is None or self.n % max(1, int(round(self.fps))) == 0:
@@ -355,7 +414,8 @@ class HoleDetector:
         flat = np.append(start.ravel(), False).astype(np.float32)
         valid_up = (self.up_idx < self.gh * self.gw).sum(axis=1)
         up = flat[self.up_idx].sum(axis=1) / np.maximum(valid_up, 1)
-        self.arr = self.arr * self.arr_decay + up.reshape(self.gh, self.gw)
+        arrivals = self.arr * self.arr_decay + up.reshape(self.gh, self.gw)
+        self.arr = arrivals if supported is None else np.where(supported, arrivals, self.arr)
         self.arr[moving] = 0.0
 
         # накопление перед клеткой по дивергенции. Дивергенция плотности потока < 0 --
@@ -367,17 +427,22 @@ class HoleDetector:
             d = cv2.resize(div.astype(np.float32), (self.gw, self.gh), interpolation=cv2.INTER_LINEAR)
             if self.div_base is None:
                 self.div_base = d.copy()
+            elif supported is not None:
+                self.div_base = np.where(np.isfinite(d) & ~np.isfinite(self.div_base), d, self.div_base)
             anom = np.append((d - self.div_base).ravel(), np.nan)
             ups = anom[self.up_div_idx]
             ok_up = np.isfinite(ups).sum(axis=1) > 0
             mean_up = np.where(ok_up, np.nansum(ups, axis=1) / np.maximum(np.isfinite(ups).sum(axis=1), 1), 0.0)
             accum = (mean_up < -self.div_accum).reshape(self.gh, self.gw)
-            keep = np.isfinite(self.hole_since)            # в дырках "обычное" не обновляем
-            self.div_base = np.where(keep, self.div_base, self.a_div * self.div_base + (1 - self.a_div) * d)
+            baseline_keep = np.isfinite(self.hole_since)  # в дырках "обычное" не обновляем
+            if supported is not None:
+                baseline_keep |= ~np.isfinite(d)
+            self.div_base = np.where(baseline_keep, self.div_base, self.a_div * self.div_base + (1 - self.a_div) * d)
 
         # частота проездов сейчас, 1/с: бегущее среднее с поправкой на короткую историю
         ev = start.astype(np.float32) * self.fps
-        self.r_now = self.a_now * self.r_now + (1 - self.a_now) * ev
+        current_rate = self.a_now * self.r_now + (1 - self.a_now) * ev
+        self.r_now = current_rate if supported is None else np.where(supported, current_rate, self.r_now)
         self.w_now = self.a_now * self.w_now + (1 - self.a_now)
         now = self.r_now / max(self.w_now, 1e-6)
 
@@ -489,6 +554,18 @@ class HoleDetector:
         idle_h = np.minimum(np.where(holes_mask, still, idle), t - self.t0)
         holes = self._extract(holes_mask, idle_h, ratio_cells, c, t, lane, self._core)
         self.state = HoleState(holes=holes, incident=any(h.incident for h in holes))
+        self.gate_stats = {
+            'passes1_cells': int((self.passes >= 1).sum()),
+            'passes2_cells': int((self.passes >= 2).sum()),
+            'passes3_cells': int((self.passes >= 3).sum()),
+            'moving_cells': int(moving.sum()),
+            'lane_cells': int(lane.sum()),
+            'candidate_cells': int(cand.sum()),
+            'seed_cells': int(seeds.sum()),
+            'core_cells': int(self._core.sum()),
+            'holes_out': len(holes),
+            'max_passes': int(self.passes.max()),
+        }
         return self.state
 
     # ------------------------------------------------------------------
@@ -506,6 +583,8 @@ class HoleDetector:
                 if comp.sum() < self.min_cells:
                     continue
                 m = self._outline(comp, p, t)
+                if getattr(c, 'support', None) is not None:
+                    m = m & np.asarray(c.support, dtype=np.uint8)
                 cnts, _ = cv2.findContours(m, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
                 eps = max(1.0, 1.5 * self.W / 640)
                 polys = [cv2.approxPolyDP(cn, eps, True).reshape(-1, 2) for cn in cnts

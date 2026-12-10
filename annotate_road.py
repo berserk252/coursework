@@ -258,7 +258,8 @@ class Editor:
         cv2.imshow(WIN, render(base, self.rp, self.cur, self.txt, lines))
 
     def edit(self, rp: RoadParts, src: Source, on_save, header=(), help_lines=HELP,
-             show: str = "frame", camera: bool = False, on_view=None) -> str:
+             show: str = "frame", camera: bool = False, on_view=None,
+             min_parts: int = 2, validate_parts: bool = True) -> str:
         """Правка rp поверх кадров src.
         on_save(rp) -> текст статуса; не сохранилось -- ValueError с причиной.
         show -- начальный фон: "frame", "median" или "trails".
@@ -355,10 +356,10 @@ class Editor:
                 status = on_view(rp) or ""
             elif key == "s":
                 good = [p for p in rp.parts if len(p["points"]) >= 3]
-                if len(good) < 2:
-                    status = "нужно хотя бы две части по 3+ вершины"
+                if len(good) < min_parts:
+                    status = f"нужно хотя бы {min_parts} частей по 3+ вершины"
                     continue
-                bad = check_parts(RoadParts(good), src.W, src.H)
+                bad = check_parts(RoadParts(good), src.W, src.H) if validate_parts else None
                 if bad:
                     status = "не сохранено: " + bad
                     continue

@@ -25,11 +25,18 @@ class MotionState:
     speed: float = 0.
     stop_s: float = 0.
     state: str = 'warming'
+    stationary_s: float = 2.
+    incident_s: float = 6.
+    prior_motion: bool = False
+    moving_since: float | None = None
+    moving_origin: np.ndarray | None = None
 
     def update(self, box, t):
         point=np.array([(box[0]+box[2])/2,(box[1]+box[3])/2],float)
         if self.history and t-self.history[-1][0]>1.0:
             self.history.clear();self.stopped_since=None
+            self.prior_motion=False;self.moving_since=None;self.moving_origin=None
+            self.velocity=np.zeros(2);self.speed=0.
         self.history.append((t,point))
         while len(self.history)>2 and t-self.history[0][0]>1.5:self.history.popleft()
         self.stop_s=0.
@@ -42,12 +49,22 @@ class MotionState:
         diagonal=float(np.hypot(box[2]-box[0],box[3]-box[1]))
         threshold=max(1.5,.025*diagonal)
         if self.speed <= threshold*(1.8 if self.state=='stationary' else 1):
+            self.moving_since=None;self.moving_origin=None
             if self.stopped_since is None:self.stopped_since=t
             self.stop_s=t-self.stopped_since
-            self.state='stationary' if self.stop_s>=2.0 else 'slow'
+            self.state='stationary' if self.stop_s>=self.stationary_s else 'slow'
         else:
             self.stopped_since=None;self.state='moving'
+            if self.moving_since is None:
+                self.moving_since=t;self.moving_origin=point.copy()
+            if t-self.moving_since>=.6 and np.linalg.norm(point-self.moving_origin)>=max(2.,.04*diagonal):
+                self.prior_motion=True
         return self
+
+    @property
+    def prolonged_stop_candidate(self):
+        """Наблюдавшийся проезд и долгая остановка; не доказательство столкновения."""
+        return self.prior_motion and self.state=='stationary' and self.stop_s>=self.incident_s
 
 
 @dataclass
@@ -61,6 +78,7 @@ class Vehicle:
     time: float
     source: str
     part: int = -1
+    evidence: dict = field(default_factory=dict)
 
 
 def overlap(a,b):
@@ -69,7 +87,10 @@ def overlap(a,b):
 
 
 class VehicleTracker:
-    def __init__(self, custom_model, seg_model=None, hz=4., imgsz=1280, conf=.15, config_dir=None):
+    def __init__(self, custom_model, seg_model=None, hz=4., imgsz=1280, conf=.15, config_dir=None,
+                 stationary_s=2., incident_s=6.):
+        if hz<=0 or stationary_s<0 or incident_s<0:
+            raise ValueError('hz должен быть положительным; временные пороги неотрицательны')
         if config_dir:
             path=Path(config_dir);path.mkdir(parents=True,exist_ok=True)
             os.environ['YOLO_CONFIG_DIR']=str(path)
@@ -78,7 +99,8 @@ class VehicleTracker:
         import torch
         from ultralytics import YOLO
         from ultralytics.trackers.byte_tracker import BYTETracker
-        torch.set_num_threads(2)
+        self.cpu_threads = max(1, int(os.environ.get('CV_THREADS', '2')))
+        torch.set_num_threads(self.cpu_threads)
         self._torch = torch
         self.models=[]
         for kind,path in (('seg',seg_model),('custom',custom_model)):
@@ -88,6 +110,7 @@ class VehicleTracker:
                 self.models.append((kind,YOLO(str(path)),path))
         if not self.models:raise ValueError('Нужна хотя бы одна модель YOLO')
         self.hz,self.imgsz,self.conf=float(hz),imgsz,conf
+        self.stationary_s,self.incident_s=float(stationary_s),float(incident_s)
         args=SimpleNamespace(track_high_thresh=.22,track_low_thresh=.10,new_track_thresh=.22,
                              track_buffer=max(2,round(2*hz)),match_thresh=.8,fuse_score=True)
         self.tracker=BYTETracker(args)
@@ -99,6 +122,8 @@ class VehicleTracker:
 
     def metadata(self):
         return {'tracker':'Ultralytics ByteTrack','inference_hz':self.hz,'imgsz':self.imgsz,
+                'stationary_s':self.stationary_s,'incident_s':self.incident_s,
+                'prior_motion_required':True,
                 'speed_units':'image px/s; not km/h','models':[
                     {'kind':kind,'path':str(path),'sha256':hashlib.sha256(path.read_bytes()).hexdigest(),
                      'names':model.names} for kind,model,path in self.models]}
@@ -114,7 +139,7 @@ class VehicleTracker:
                                  classes=ids,device='cpu',retina_masks=True,agnostic_nms=True,verbose=False)[0]
             # Инициализация предиктора Ultralytics переустанавливает число потоков.
             # Возвращаем лимит, чтобы параллельные видео не вытесняли друг друга.
-            self._torch.set_num_threads(2)
+            self._torch.set_num_threads(getattr(self, 'cpu_threads', 2))
             for i,box in enumerate(result.boxes):
                 xyxy=box.xyxy[0].cpu().numpy().astype(np.float32)
                 if float((xyxy[2:]-xyxy[:2]).prod()) > .20*frame.shape[0]*frame.shape[1]:continue
@@ -140,7 +165,8 @@ class VehicleTracker:
         self.current=[]
         for row in tracked:
             ident,idx=int(row[4]),int(row[-1]);d=detections[idx]
-            state=self.states.setdefault(ident,MotionState()).update(row[:4],t)
+            state=self.states.setdefault(ident,MotionState(stationary_s=self.stationary_s,
+                                                         incident_s=self.incident_s)).update(row[:4],t)
             vehicle=Vehicle(ident,row[:4].copy(),d['label'],float(row[5]),d['mask'],state,t,d['source'])
             if labels is not None:vehicle.part=self.assign_part(vehicle,labels)
             self.current.append(vehicle)
@@ -176,7 +202,8 @@ class VehicleTracker:
     @staticmethod
     def draw(image,vehicles,text,t):
         for v in vehicles:
-            color=(200,160,0) if v.motion.state=='stationary' else (40,180,40)
+            color=((30,30,230) if v.evidence.get('incident_candidate') else
+                   (200,160,0) if v.motion.state=='stationary' else (40,180,40))
             if v.mask is not None:
                 # Один объект используется на нескольких междетекторных кадрах.
                 # Контур считаем один раз, смешиваем цвет только в его области.
@@ -198,6 +225,7 @@ class VehicleTracker:
             x1,y1,x2,y2=np.round(v.box).astype(int)
             cv2.rectangle(image,(x1,y1),(x2,y2),color,1)
             detail=f' стоит {v.motion.stop_s:.0f}с' if v.motion.state=='stationary' else ''
+            if v.evidence.get('incident_candidate'):detail+=' кандидат'
             label=f'#{v.id}'+(f' {v.label}{detail}' if (x2-x1)*(y2-y1)>1300 else detail)
             text.draw(image,label,max(0,x1),max(0,y1-11),size=9,color=color)
             points=np.array([p for _,p in v.motion.history],np.int32)
@@ -205,7 +233,9 @@ class VehicleTracker:
 
 
 TRACK_FIELDS=['frame','time_s','scene_id','track_id','class','confidence','source','x1','y1','x2','y2',
-              'speed_px_s','direction_image_deg','stationary_s','motion_state','part','mask_area_px']
+              'speed_px_s','direction_image_deg','stationary_s','motion_state','part','mask_area_px',
+              'prior_motion','prolonged_stop_candidate','background_known_fraction',
+              'background_foreground_fraction','background_ready','incident_candidate','incident_status']
 
 
 def track_row(vehicle,frame,t,scene_id=0,scale=1.):
@@ -213,4 +243,8 @@ def track_row(vehicle,frame,t,scene_id=0,scale=1.):
     return [frame,f'{t:.3f}',scene_id,vehicle.id,vehicle.label,f'{vehicle.confidence:.4f}',vehicle.source,
             *[f'{x/scale:.2f}' for x in vehicle.box],f'{vehicle.motion.speed/scale:.3f}',f'{direction:.2f}',
             f'{vehicle.motion.stop_s:.3f}',vehicle.motion.state,vehicle.part+1,
-            int(vehicle.mask.sum()) if vehicle.mask is not None else 0]
+            int(vehicle.mask.sum()) if vehicle.mask is not None else 0,
+            int(vehicle.motion.prior_motion),int(vehicle.motion.prolonged_stop_candidate),
+            vehicle.evidence.get('known_fraction',''),vehicle.evidence.get('foreground_fraction',''),
+            int(vehicle.evidence.get('background_ready',False)),
+            int(vehicle.evidence.get('incident_candidate',False)),vehicle.evidence.get('status','unmeasured')]

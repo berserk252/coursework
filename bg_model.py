@@ -77,17 +77,17 @@ class BackgroundModel:
         """
         # Эталон запуска берём из ранней части окна. Иначе раннее ДТП
         # успевает занять большую часть неподвижных наблюдений за 12 с.
-        # Проезжающие машины убирает медиана всех ранних кадров; маска
-        # движения проверяет, что выбранный уровень хотя бы раз был тихим.
+        # Проезжающие машины не участвуют ни в выборе уровня, ни в его
+        # достоверности. Один тихий кадр не должен превращать похожие
+        # движущиеся наблюдения в min_cnt подтверждений неподвижного фона.
         initial=list(self.ring)[:self.bootstrap_n]
         samples = np.stack([g for g, _ in initial])
         still = np.stack([s for _, s in initial]) & self.road[None]
-        samples[:,~self.road] = np.nan
+        samples = np.where(still, samples, np.nan)
         with warnings.catch_warnings():
             warnings.simplefilter('ignore', RuntimeWarning)
             center = np.nanmedian(samples, axis=0)
-        selected = self.road[None] & (np.abs(samples - center[None]) <= self.std_max)
-        selected &= (selected & still).any(axis=0)[None]
+        selected = still & (np.abs(samples - center[None]) <= self.std_max)
         count = selected.sum(axis=0).astype(np.float32)
         mean = np.where(selected, samples, 0).sum(axis=0) / np.maximum(count, 1)
         variance = np.where(selected, (samples - mean[None]) ** 2, 0).sum(axis=0) / np.maximum(count, 1)

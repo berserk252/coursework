@@ -34,7 +34,7 @@ TABLES = ('stats', 'holes', 'field_stats')
 ALGORITHM = ('flow_polygons.py', 'flow_canvas.py', 'flow_filters.py', 'divergence_curl.py',
              'flow_stats.py', 'bg_model.py', 'flow_holes.py', 'foreground_objects.py',
              'auto_road.py', 'road_parts.py', 'mask_regions.py', 'spatial_support.py', 'flow_trace.py',
-             'flow_profiles.py')
+             'flow_profiles.py', 'hole_sensitivity.py')
 FORBIDDEN = {'torch', 'torchvision', 'ultralytics', 'vehicle_tracker'}
 SETTINGS = ['--road_mode', 'auto', '--max_width', '640',
             '--cell', '24', '--memory', '0.9', '--egomotion', '1', '--edges', '1',
