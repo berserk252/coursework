@@ -75,16 +75,20 @@ def clip_holes(holes, foreground, known, labels, min_area=24, raw_foreground=Non
     return result
 
 
+FO_DIAGNOSTIC_FIELDS = ('fo_valid', 'fo_active_pixels', 'fo_candidate_pixels', 'fo_motion_held_pixels', 'fo_quiet_pixels', 'fo_young_clock_reset_pixels', 'fo_mature_clock_reset_pixels', 'fo_mature_seed_pixels', 'fo_stable_pixels', 'fo_stable_components', 'fo_reject_area', 'fo_reject_stable_fraction', 'fo_reject_known20', 'fo_reject_raw_fg', 'fo_reject_novel', 'fo_reject_old_edges', 'fo_reject_bg_diff', 'fo_accepted_objects', 'fo_accepted_bg_invalid')
+
+
 class ForegroundObjects:
     """Показывает неподвижный передний план, даже если в нём не было трёх проездов.
 
     Новые края отсекают плоские изменения освещения и следы уехавших машин.
     Метка stationary означает занятую область/очередь, а не отдельное ДТП.
     """
-    def __init__(self, shape, fps, min_area=60, confirm_s=2.0, smooth_s=.4):
+    def __init__(self, shape, fps, min_area=60, confirm_s=2.0, smooth_s=.4, *, refine_young_grace=True):
         self.shape, self.fps = shape, float(fps)
         self.min_area, self.confirm_s = min_area, confirm_s
         self.smooth_s = smooth_s
+        self.refine_young_grace = bool(refine_young_grace)
         self.reset()
 
     def reset(self):
@@ -96,6 +100,7 @@ class ForegroundObjects:
         self.last_t = None
         self.previous = {}
         self.next_id = 1000000
+        self.diagnostic_counts = dict.fromkeys(FO_DIAGNOSTIC_FIELDS, 0)
 
     def forget_background(self,cleared):
         if not cleared.any():return
@@ -116,6 +121,9 @@ class ForegroundObjects:
                frame=None, known=None):
         if cut:
             self.reset()
+        self.diagnostic_counts = dict.fromkeys(FO_DIAGNOSTIC_FIELDS, 0)
+        counts = self.diagnostic_counts
+        counts['fo_valid'] = int(valid)
         if not valid:
             self.last_t = t
             return []
@@ -138,11 +146,18 @@ class ForegroundObjects:
         moving = self.motion_hold > 0
         quiet = candidate & ~moving
         self.gap = np.where(quiet, 0., self.gap + dt).astype(np.float32)
-        tolerance=np.where(self.age>=self.confirm_s,2.,.25)
+        tolerance=np.where(self.age>=self.confirm_s,2.,(.3 + dt + 1e-6) if self.refine_young_grace else .25)
+        counts['fo_young_clock_reset_pixels'] = int(((self.age > 0) & (self.age < self.confirm_s) & ~quiet & (self.gap > tolerance)).sum())
+        counts['fo_mature_clock_reset_pixels'] = int(((self.age >= self.confirm_s) & ~quiet & (self.gap > tolerance)).sum())
         self.age = np.where(quiet, self.age + dt, np.where(self.gap <= tolerance, self.age, 0.)).astype(np.float32)
         # Сначала выделяем неподвижное ядро. Иначе однотонный стоящий фургон,
         # касающийся в маске едущей очереди, отбрасывался вместе со всей очередью.
+        counts['fo_active_pixels'] = int(self.active.sum())
+        counts['fo_candidate_pixels'] = int(candidate.sum())
+        counts['fo_motion_held_pixels'] = int((moving & domain).sum())
+        counts['fo_quiet_pixels'] = int(quiet.sum())
         stable_mask = candidate & (self.age >= self.confirm_s)
+        counts['fo_mature_seed_pixels'] = int(stable_mask.sum())
         allow = candidate
         for _ in range(max(1, round(6 * labels.shape[1] / 640))):
             stable_mask = (cv2.dilate(stable_mask.astype(np.uint8), np.ones((3, 3), np.uint8)) > 0) & allow
@@ -150,6 +165,7 @@ class ForegroundObjects:
         stable_mask=cv2.morphologyEx(stable_mask.astype(np.uint8),cv2.MORPH_OPEN,
                                     cv2.getStructuringElement(cv2.MORPH_ELLIPSE,(size,size)),
                                     borderType=cv2.BORDER_CONSTANT,borderValue=0)>0
+        counts['fo_stable_pixels'] = int(stable_mask.sum())
         # Эталон уже сглажен BackgroundModel.smooth(). Одинаковый масштаб
         # деталей не даёт фактуре неподвижного фона стать «новыми» краями.
         edges = cv2.Canny(cv2.GaussianBlur(gray, (5, 5), 0), 50, 120) > 0
@@ -161,23 +177,30 @@ class ForegroundObjects:
         minimum_area = max(12, round(self.min_area * (labels.shape[1] / 640) ** 2))
         for part in range(int(labels.max()) + 1):
             n, lab, stats, _ = cv2.connectedComponentsWithStats((stable_mask & (labels == part)).astype(np.uint8), 8)
+            counts['fo_stable_components'] += n - 1
             for i in sorted(range(1, n), key=lambda j: -stats[j, cv2.CC_STAT_AREA]):
                 if stats[i, cv2.CC_STAT_AREA] < minimum_area:
+                    counts['fo_reject_area'] += 1
                     continue
                 mask = lab == i
                 stable = self.age[mask]
                 if (stable >= self.confirm_s).mean() < .5:
+                    counts['fo_reject_stable_fraction'] += 1
                     continue
                 observed=mask & known
                 if observed.sum()<20:
+                    counts['fo_reject_known20'] += 1
                     continue
                 raw_fraction = float(foreground[observed].mean())
                 if raw_fraction < .05:
+                    counts['fo_reject_raw_fg'] += 1
                     continue  # исходник уже совпал с фоном: не держим «призрак»
                 near = cv2.dilate(mask.astype(np.uint8), np.ones((3, 3), np.uint8)) > 0
                 if (novel & near).sum() < max(5, .005 * mask.sum()):
+                    counts['fo_reject_novel'] += 1
                     continue
                 if edges[mask].mean() < .8 * (old_edges[mask] > 0).mean():
+                    counts['fo_reject_old_edges'] += 1
                     continue                         # опустевшая область прежней машины
                 x, y, w, h = stats[i, :4]
                 area = int(stats[i, cv2.CC_STAT_AREA])
@@ -215,6 +238,7 @@ class ForegroundObjects:
                                   'created': created, 'origin':origin, 'origin_mask':origin_mask,
                                   'last_seen': t, 'bg_diff': difference}
                 if difference < .25:
+                    counts['fo_reject_bg_diff'] += 1
                     continue
                 grid = cv2.resize(mask[:gh*cell, :gw*cell].astype(np.float32), (gw, gh), interpolation=cv2.INTER_AREA) > .15
                 core = np.zeros_like(mask)
@@ -223,6 +247,8 @@ class ForegroundObjects:
                 core &= labels == part
                 coverage = min(float(known[core].mean()) if core.any() else 0., float(known[mask].mean()))
                 bg_valid = coverage >= .5 and int((known & mask).sum()) >= 20
+                counts['fo_accepted_objects'] += 1
+                counts['fo_accepted_bg_invalid'] += int(not bg_valid)
                 output.append(Hole(id=ident, part=part, cells=grid, core=grid, polygons=contours(mask),
                                    mask=mask, area_px=int(mask.sum()), idle_s=float(np.quantile(stable, .4)),
                                    age_s=t-created, v_in=0., bg_diff=difference, bg_valid=bg_valid,

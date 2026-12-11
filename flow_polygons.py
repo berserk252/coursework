@@ -57,7 +57,7 @@ from spatial_support import SpatialSupport
 from flow_trace import TraceWriter
 from flow_holes import HoleDetector, pool_mean
 from foreground_objects import ForegroundObjects, FlowRegionConfirmation, stable_output_regions
-from foreground_objects import mask_of, contours
+from foreground_objects import mask_of, contours, FO_DIAGNOSTIC_FIELDS
 from auto_road import scene_plans
 from flow_stats import SpeedMeter
 from road_parts import RoadParts, part_color
@@ -617,7 +617,7 @@ def process(video, out_root, rel, args, txt):
     hd = HoleDetector(fps, labels, scale, incident_s=args.incident_s, fill_px=0,
                       soft_grow=False, grow_px=24, **hole_parameters(args))
     bgm = make_background(args, fps, road, labels)
-    occupancy = ForegroundObjects((H, W), fps)
+    occupancy = ForegroundObjects((H, W), fps, refine_young_grace=(yolo_source is None))
     spatial = SpatialSupport((H, W))
     confirmation=make_confirmation(args, occupancy)
     trace = TraceWriter(os.path.join(out_root, 'trace_cache', rel, stem), video, fps, (H, W),
@@ -676,6 +676,11 @@ def process(video, out_root, rel, args, txt):
     fs_sum = {}                                  # сводка по кадрам, где есть дырка
     n_bg_cut = 0
     gate_stream = gate_table = None
+    stage_stream = stage_table = None
+    stage_fields = ('frame', 'time_s', 'valid', 'cut', 'processed', 'bg_enabled',
+        'raw_hd_holes', 'fo_called', *FO_DIAGNOSTIC_FIELDS,
+        'frc_output_regions', 'frc_red_regions', 'stable_output_regions', 'stable_output_red_regions',
+        'spatial_final_regions', 'spatial_final_red_regions', 'published_regions', 'published_red_regions')
     gate_names = ('passes1_cells', 'passes2_cells', 'passes3_cells', 'moving_cells',
                   'lane_cells', 'candidate_cells', 'seed_cells', 'core_cells',
                   'holes_out', 'max_passes')
@@ -685,6 +690,14 @@ def process(video, out_root, rel, args, txt):
         gate_stream = open(os.path.join(gate_dir, stem + '.csv'), 'w', newline='')
         gate_table = csv.writer(gate_stream)
         gate_table.writerow(('frame', 'time_s', 'valid', 'repeated_frame', *gate_names))
+        stage_dir = os.path.join(out_root, 'foreground_gate_stats', rel)
+        os.makedirs(stage_dir, exist_ok=True)
+        stage_stream = open(os.path.join(stage_dir, stem + '.csv'), 'w', newline='')
+        stage_table = csv.DictWriter(stage_stream, fieldnames=stage_fields)
+        stage_table.writeheader()
+        initial_stage = dict.fromkeys(stage_fields, 0)
+        initial_stage.update(frame=0, time_s=0., valid=int(first_valid), bg_enabled=int(bgm is not None))
+        stage_table.writerow(initial_stage)
 
     limit = int(args.seconds * fps) if args.seconds > 0 else 0
     snapshot_frames = {round(float(x) * fps) for x in args.snapshot_times.split(",") if x.strip()}
@@ -833,6 +846,10 @@ def process(video, out_root, rel, args, txt):
             gate_table.writerow((idx, f'{t:.3f}', int(valid), int(repeated_frame),
                                  *(counts.get(name, 0) for name in gate_names)))
         holes = list(st.holes)
+        stage_counts = dict.fromkeys(stage_fields, 0) if stage_table is not None else None
+        if stage_counts is not None:
+            stage_counts.update(frame=idx, time_s=t, valid=int(valid), cut=int(cut),
+                                processed=1, bg_enabled=int(bgm is not None), raw_hd_holes=len(holes))
         base_holes = holes
         if bgm is not None:
             if cut:
@@ -859,12 +876,24 @@ def process(video, out_root, rel, args, txt):
             previous_occupancy_t = occupancy.last_t
             objects = occupancy.update(gray, bgm.bg, foreground, c.moving, labels, t,
                                        hd.cell, hd.gh, hd.gw, cut=cut, valid=valid, frame=frame, known=known)
+            if stage_counts is not None:
+                stage_counts.update(occupancy.diagnostic_counts)
+                stage_counts['fo_called'] = 1
             observe_confirmation(confirmation, occupancy, known=known, labels=labels, t=t,
                 previous_t=previous_occupancy_t, frame_index=idx, valid=valid, cut=cut)
             holes = confirmation.update(holes,objects,labels,hd.cell,t,foreground,known) if valid else []
+            if stage_counts is not None:
+                stage_counts.update(frc_output_regions=len(holes),
+                                    frc_red_regions=sum(bool(h.incident) for h in holes))
             base_holes = stable_output_regions(holes, occupancy.confirm_s)
+            if stage_counts is not None:
+                stage_counts.update(stable_output_regions=len(base_holes),
+                                    stable_output_red_regions=sum(bool(h.incident) for h in base_holes))
             holes = spatial.update(base_holes, gray, bgm.bg, t, frame=frame, known=known,
                                    foreground=foreground, pixel_age=occupancy.age, scene_id=scene_id) if valid else []
+            if stage_counts is not None:
+                stage_counts.update(spatial_final_regions=len(holes),
+                                    spatial_final_red_regions=sum(bool(h.incident) for h in holes))
             if stop_confirmation == 'fresh':
                 holes = confirmation.finalize_visible_regions(holes, known)
             for hole in holes:
@@ -881,6 +910,10 @@ def process(video, out_root, rel, args, txt):
         if holes and math.isnan(t_first_hole):
             t_first_hole = t
         incident = any(h.incident for h in holes)
+        if stage_counts is not None:
+            stage_counts.update(published_regions=len(holes),
+                                published_red_regions=sum(bool(h.incident) for h in holes))
+            stage_table.writerow(stage_counts)
         write_prediction(idx, holes)
         if incident and math.isnan(t_first_inc):
             t_first_inc = t
@@ -939,7 +972,7 @@ def process(video, out_root, rel, args, txt):
                            bg_recovered_scene_px=int(bgm.recovered.sum())), gray=gray)
         prev_gray = gray
         if time.monotonic() - progress_at >= 30:
-            for stream in (f_csv, f_holes, f_fs, gate_stream, prediction_stream, velocity_track_stream):
+            for stream in (f_csv, f_holes, f_fs, gate_stream, stage_stream, prediction_stream, velocity_track_stream):
                 if stream is None:
                     continue
                 stream.flush()
@@ -1016,6 +1049,8 @@ def process(video, out_root, rel, args, txt):
     f_fs.close()
     if gate_stream is not None:
         gate_stream.close()
+    if stage_stream is not None:
+        stage_stream.close()
     if prediction_stream is not None:
         prediction_stream.close()
     if velocity_track_stream is not None:
